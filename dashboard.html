@@ -391,7 +391,15 @@ function renderKepco(K, isSample, kErr){
   const I=(K.indus||[]).slice(0,10);
   $('kIndTag').textContent=ym(K.indus_last||K.last)+' · 전년 동월 대비';
   upsert('kInd',{type:'bar',data:{labels:I.map(r=>r.biz.length>12?r.biz.slice(0,12)+'…':r.biz),datasets:[{label:'사용량',data:I.map(r=>r.usage/1e6),backgroundColor:I.map(r=>r.yoy!=null&&r.yoy>=5?C.orange:C.blueD),borderRadius:4,barPercentage:.75}]},
-    options:{indexAxis:'y',plugins:{legend:{display:false},tooltip:{callbacks:{title:c=>I[c[0].dataIndex].biz,label:c=>' '+fmt(c.parsed.x)+' GWh',afterLabel:c=>{const r=I[c.dataIndex];return (r.yoy!=null?' 전년 동월 대비 '+(r.yoy>=0?'+':'')+r.yoy+'%':'')+(r.unit?'\n 판매단가 '+fmt(r.unit,1)+' 원/kWh':'')}}}},scales:{x:{ticks:{callback:v=>fmt(v)}},y:{grid:{display:false}}}}});
+    options:{indexAxis:'y',plugins:{legend:{display:false},tooltip:{callbacks:{title:c=>I[c[0].dataIndex].biz,label:c=>' '+fmt(c.parsed.x)+' GWh',afterLabel:c=>{const r=I[c.dataIndex];return (r.yoy!=null?' 전년 동월 대비 '+(r.yoy>=0?'+':'')+r.yoy+'%':'')+(r.unit?'\n 판매단가 '+fmt(r.unit,1)+' 원/kWh':'')}}}},layout:{padding:{right:8}},scales:{x:{suggestedMax:Math.max(0,...I.map(r=>r.usage/1e6))*1.38,ticks:{callback:v=>fmt(v)}},y:{grid:{display:false}}}},
+    plugins:[{id:'indLabels',afterDatasetsDraw(ch){ // 막대 끝에 사용량과 전년 동월 대비 증감률 표기
+      const ctx=ch.ctx, meta=ch.getDatasetMeta(0); ctx.save(); ctx.textBaseline='middle';
+      meta.data.forEach((el,i)=>{const r=I[i]; if(!r) return; let x=el.x+6;
+        ctx.font="700 11px 'Pretendard','Malgun Gothic',sans-serif"; ctx.fillStyle=C.ink;
+        const t1=fmt(r.usage/1e6); ctx.fillText(t1,x,el.y); x+=ctx.measureText(t1).width+5;
+        if(r.yoy!=null){ctx.font="800 11px 'Pretendard','Malgun Gothic',sans-serif"; ctx.fillStyle=r.yoy>=0?C.orange:C.blueD;
+          ctx.fillText('('+(r.yoy>0?'+':r.yoy<0?'−':'')+Math.abs(r.yoy).toFixed(1)+'%)',x,el.y);}
+      }); ctx.restore();}}]});
   const RN=(K.renew||[]).filter(r=>r.capacity>0);
   $('kRenTag').textContent=K.renew_year?K.renew_year+'년 · 발전원별 설비용량':'-';
   const rp=[C.mustard,C.olive,C.blue,C.taupe,'#6FB1C0',C.slate,C.orange,'#9CC9D3'];
