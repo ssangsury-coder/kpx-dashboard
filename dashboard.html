@@ -257,7 +257,8 @@ function render(d){
     if(age>45){st.className='live err';$('liveTxt').textContent='업데이트 지연 · '+(age>=120?Math.round(age/60)+'시간':Math.round(age)+'분')+' 전';}
   }
   const n=$('notice');
-  const errs=(d.errors||[]);
+  const errs=(d.errors||[]).filter(e=>!(e.job==='한전 통계'&&d.kepco));
+  const kErr=(d.errors||[]).find(e=>e.job==='한전 통계'&&d.kepco);
   if(!d.sample&&errs.length){
     n.innerHTML='<b>⚠ 수집 오류 '+errs.length+'건</b> · 아래 메시지를 확인하세요.'+(L.ts?'':' (아직 수집된 데이터가 없습니다)')+'<br>'+errs.map(e=>'· <b>'+e.job+'</b>: '+String(e.msg).replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))).join('<br>');
     n.classList.add('show'); n.style.background='#FBE3DE'; n.style.borderColor='#E8A99B'; n.style.color='#8E2A18';
@@ -358,14 +359,15 @@ function render(d){
   $('recs').innerHTML=item('최대수요',R.max_demand,'MW',0,C.ink)+item('최저 공급예비력',R.min_reserve,'MW',0,C.bad)+item('최대 가스 출력',R.max_gas,'MW',0,C.blueD)
     +item('최대 태양광',R.max_solar,'MW',0,C.mustard)+item('최고 SMP(육지)',R.max_smp,'원/kWh',2,C.orange)+item('최저 SMP(육지)',R.min_smp,'원/kWh',2,C.olive);
   $('recSince').textContent=R.since?R.since.slice(0,10)+' 이후 수집분':'-';
-  renderKepco(d.kepco, d.sample);
+  renderKepco(d.kepco, d.sample, kErr);
 }
 
-function renderKepco(K, isSample){
+function renderKepco(K, isSample, kErr){
   const n=$('kpNotice');
   if(!K){n.innerHTML='한전 통계가 아직 없습니다. 한국전력 전력데이터 개방포털에서 <b>API 인증키</b>를 발급받아 <b>config.ini [kepco] api_key</b>에 넣으면 하루 1회 자동 수집됩니다.';n.classList.add('show');
     ['kUnit','kUsage','kInd','kRen'].forEach(id=>$(id).parentElement.classList.add('noData'));return;}
-  n.classList.toggle('show',!!isSample); if(isSample) n.innerHTML='<b>샘플 데이터</b>입니다. 한전 API 키를 넣고 수집기를 실행하면 실제 통계로 바뀝니다.';
+  n.classList.toggle('show',!!isSample||!!kErr); if(isSample) n.innerHTML='<b>샘플 데이터</b>입니다. 한전 API 키를 넣고 수집기를 실행하면 실제 통계로 바뀝니다.';
+  else if(kErr) n.innerHTML='<b>한전 최신 통계를 받지 못해 마지막 수집분을 표시 중입니다.</b> '+String(kErr.msg).replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]));
   const ym=s=>s?s.slice(0,4)+'.'+s.slice(4):'-';
   const lab=K.months.map(m=>m.slice(2,4)+'.'+m.slice(4));
   $('kpMonth').textContent='최근 공개월 '+ym(K.last);
@@ -387,7 +389,7 @@ function renderKepco(K, isSample){
   upsert('kUsage',{type:'bar',data:{labels:lab,datasets:top.map(k=>({label:k,data:K.contract[k].usage.map(v=>v==null?null:v/1e9),backgroundColor:pal[k]||C.blue,stack:'u'}))},
     options:{plugins:{legend:{position:'top',align:'end',labels:{font:{size:10.5}}},tooltip:{callbacks:{label:c=>' '+c.dataset.label+': '+fmt(c.parsed.y,2)+' TWh'}}},scales:{x:{stacked:true,grid:{display:false},ticks:{maxRotation:0,maxTicksLimit:12}},y:{stacked:true}}}});
   const I=(K.indus||[]).slice(0,10);
-  $('kIndTag').textContent=ym(K.last)+' · 전년 동월 대비';
+  $('kIndTag').textContent=ym(K.indus_last||K.last)+' · 전년 동월 대비';
   upsert('kInd',{type:'bar',data:{labels:I.map(r=>r.biz.length>12?r.biz.slice(0,12)+'…':r.biz),datasets:[{label:'사용량',data:I.map(r=>r.usage/1e6),backgroundColor:I.map(r=>r.yoy!=null&&r.yoy>=5?C.orange:C.blueD),borderRadius:4,barPercentage:.75}]},
     options:{indexAxis:'y',plugins:{legend:{display:false},tooltip:{callbacks:{title:c=>I[c[0].dataIndex].biz,label:c=>' '+fmt(c.parsed.x)+' GWh',afterLabel:c=>{const r=I[c.dataIndex];return (r.yoy!=null?' 전년 동월 대비 '+(r.yoy>=0?'+':'')+r.yoy+'%':'')+(r.unit?'\n 판매단가 '+fmt(r.unit,1)+' 원/kWh':'')}}}},scales:{x:{ticks:{callback:v=>fmt(v)}},y:{grid:{display:false}}}}});
   const RN=(K.renew||[]).filter(r=>r.capacity>0);

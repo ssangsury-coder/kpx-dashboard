@@ -298,6 +298,10 @@ KEPCO = {
 TOTAL_NAMES = {"전체", "합계", "전국", "계", "총계"}
 
 
+class KepcoNetError(ApiError):
+    """한전 서버 접속 실패 (시간 초과 등) - 데이터 없음(404)과 구분"""
+
+
 def _loads_lenient(text):
     """한전 API 응답이 표준 JSON과 조금 달라도 최대한 읽어냅니다.
     1) 제어문자 허용  2) 뒤에 붙은 내용 무시  3) NaN·쉼표 누락 보정  4) 행 단위로 하나씩 해석"""
@@ -346,18 +350,21 @@ def call_kepco(cfg, name, params):
     q.update(params)
     url = cfg.get("kepco", "api_base").rstrip("/") + KEPCO[name] + "?" + urllib.parse.urlencode(q)
     req = urllib.request.Request(url, headers={"User-Agent": "kpx-dashboard/1.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            text = r.read().decode("utf-8", "replace").strip()
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "replace")
-        if e.code == 404 and "NotFound" in body:
-            return []  # 아직 공개되지 않은 달·연도 → 오류가 아니라 '데이터 없음'
-        raise ApiError("HTTP %s: %s" % (e.code, body[:200]))
-    except urllib.error.URLError as e:
-        raise ApiError("네트워크 오류: %s (해외 서버에서의 접속 차단 여부 확인 필요)" % e.reason)
-    except (TimeoutError, ConnectionError, OSError) as e:
-        raise ApiError("접속 실패: %s (해외 서버에서의 접속 차단 여부 확인 필요)" % e)
+    text = None
+    for attempt in (1, 2):  # 한전 서버 응답 지연이 잦아 한 번 더 시도
+        try:
+            with urllib.request.urlopen(req, timeout=45) as r:
+                text = r.read().decode("utf-8", "replace").strip()
+            break
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")
+            if e.code == 404 and "NotFound" in body:
+                return []  # 아직 공개되지 않은 달·연도 → 오류가 아니라 '데이터 없음'
+            raise ApiError("HTTP %s: %s" % (e.code, body[:200]))
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            if attempt == 2:
+                raise KepcoNetError("한전 서버 응답 없음(시간 초과·접속 실패): %s" % getattr(e, "reason", e))
+            time.sleep(5)
     if text.startswith("<"):
         try:
             root = ET.fromstring(text)
@@ -400,7 +407,9 @@ def collect_kepco(cfg, con):
     """최근 N개월 월간 통계 중 아직 없는 달(또는 최근 3개월)만 받아 호출 횟수를 줄입니다."""
     if not cfg.get("kepco", "api_key"):
         return 0
-    fails, ok_calls, last_err = 0, 0, None
+    fails, ok_calls, last_err, net_streak = 0, 0, None, 0
+    started = time.time()
+    budget = 6 * 60  # 한 번 실행에 한전 수집은 최대 6분 (나머지는 다음 실행에서 이어 받음)
     now = datetime.now(KST)
     back = max(3, int(cfg.get("kepco", "months_back")))
     done = {(a, p): n for a, p, n in con.execute("SELECT api, period, rows FROM kepco_done")}
@@ -414,13 +423,22 @@ def collect_kepco(cfg, con):
         for api, cat in (("cntr", "cntr"), ("indus", "biz")):
             if done.get((api, m)) and idx >= 3:
                 continue
+            if time.time() - started > budget:
+                log.info("한전 수집 시간 한도 도달 - 나머지 달은 다음 실행에서 받습니다")
+                break
             try:
                 rows = call_kepco(cfg, api, {"year": m[:4], "month": m[4:]})
+                net_streak = 0
+            except KepcoNetError as e:
+                log.warning("한전 %s %s 실패: %s", api, m, e)
+                fails += 1; last_err = e; net_streak += 1
+                if net_streak >= 3:
+                    raise ApiError("한전 서버가 연속으로 응답하지 않습니다(GitHub 해외 서버 → 한전 접속 지연). "
+                                   "이전에 받은 통계는 그대로 표시되며, 3시간 뒤 자동 재시도합니다.")
+                continue
             except ApiError as e:
                 log.warning("한전 %s %s 실패: %s", api, m, e)
                 fails += 1; last_err = e
-                if fails >= 4 and ok_calls == 0:
-                    raise ApiError("한전 API 연속 실패 - " + str(e))
                 continue
             ok_calls += 1
             agg = _national(rows, cat)
@@ -494,8 +512,10 @@ def kepco_json(con):
     tot_unit = [(total[m]["bill"] / total[m]["usage"]) if total[m]["usage"] else None for m in yms]
     last = yms[-1]
     prev_y = str(int(last[:4]) - 1) + last[4:]
-    indus = _rows(con, "SELECT * FROM kepco_indus WHERE ym=? ORDER BY usage DESC", (last,))
-    indus_prev = {r["biz"]: r for r in _rows(con, "SELECT * FROM kepco_indus WHERE ym=?", (prev_y,))}
+    il = _rows(con, "SELECT MAX(ym) AS ym FROM kepco_indus")[0]["ym"]  # 산업분류별은 공개가 늦어 계약종별과 최근월이 다를 수 있음
+    il_prev = (str(int(il[:4]) - 1) + il[4:]) if il else None
+    indus = _rows(con, "SELECT * FROM kepco_indus WHERE ym=? ORDER BY usage DESC", (il,)) if il else []
+    indus_prev = {r["biz"]: r for r in _rows(con, "SELECT * FROM kepco_indus WHERE ym=?", (il_prev,))} if il else {}
     for r in indus:
         p = indus_prev.get(r["biz"])
         r["yoy"] = round((r["usage"] / p["usage"] - 1) * 100, 1) if p and p["usage"] else None
@@ -507,7 +527,7 @@ def kepco_json(con):
             "total_unit": tot_unit, "total_cust": [total[m]["cust"] for m in yms],
             "last": last, "prev_year": prev_y if prev_y in total else None,
             "last_total": total[last], "prev_total": total.get(prev_y),
-            "indus": indus[:12], "renew_year": ry, "renew": renew, "renew_years": renew_years}
+            "indus": indus[:12], "indus_last": il, "renew_year": ry, "renew": renew, "renew_years": renew_years}
 
 # ----------------------------------------------------------------- 대시보드 JSON
 def _rows(con, sql, args=()):
@@ -648,7 +668,12 @@ class Collector(threading.Thread):
                 con.commit()
                 changed = True
                 # 실패하면 다음 실행 때 바로 다시 시도 (정상일 때만 주기만큼 미룸)
-                job[3] = time.time() + (every if ok else 0)
+                if ok:
+                    job[3] = time.time() + every
+                elif every >= 3600:  # SMP는 30분, 한전은 3시간 뒤 재시도 (매 실행마다 시간 초과로 붙잡히지 않게)
+                    job[3] = time.time() + (3 * 3600 if name == "한전 통계" else 1800)
+                else:
+                    job[3] = time.time()
                 if persist and every >= 3600:
                     con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, str(job[3])))
                     con.commit()
